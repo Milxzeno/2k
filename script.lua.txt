@@ -1,0 +1,426 @@
+-- ============================================================
+-- 2K | PIXEL RANGER · FULL GAME DATA COLLECTOR
+-- เก็บ Units (Element/Type) · Gear + วิธีได้ · Materials · Damage Types
+-- + rbxassetid รูปภาพ + ปุ่มบันทึกเป็น .txt
+-- ============================================================
+if getgenv().TwoK then pcall(getgenv().TwoK.Stop) end
+local Hub = { Running = true, Flags = {}, Conns = {}, DataText = "" }
+getgenv().TwoK = Hub
+
+local RS = game:GetService("ReplicatedStorage")
+local G2D = RS:FindFirstChild("Game2D")
+local ConfigF = G2D and G2D:FindFirstChild("Config")
+local ClientF = G2D and G2D:FindFirstChild("Client")
+local SharedF = G2D and G2D:FindFirstChild("Shared")
+
+local function req(parent, name)
+	if not parent then return nil end
+	local m = parent:FindFirstChild(name)
+	if not m or not m:IsA("ModuleScript") then return nil end
+	local ok, res = pcall(require, m)
+	if ok then return res end
+	return nil
+end
+
+local UnitDatabase   = req(ConfigF, "UnitDatabase")
+local RaidConfig     = req(ConfigF, "RaidConfig")
+local ExpansionCat   = req(ConfigF, "ExpansionCatalog")
+local AssetRegistry  = req(ConfigF, "AssetRegistry")
+local BalanceConfig  = req(ConfigF, "BalanceConfig")
+local ElementTrials  = req(ConfigF, "ElementTrials")
+local GamePasses     = req(ConfigF, "GamePasses")
+local StatCalculator = req(SharedF, "StatCalculator")
+local ElementTags    = req(ClientF, "ElementTags")
+
+-- ---------- helpers ----------
+local function ser(v, ind, depth)
+	ind = ind or ""
+	depth = depth or 0
+	local t = type(v)
+	if t == "table" then
+		if depth > 5 then return "{...}" end
+		local keys = {}
+		for k in pairs(v) do table.insert(keys, k) end
+		table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+		local parts = {}
+		for _, k in ipairs(keys) do
+			local val = v[k]
+			if type(val) == "table" then
+				table.insert(parts, ind .. "  " .. tostring(k) .. ":\n" .. ser(val, ind .. "  ", depth + 1))
+			else
+				table.insert(parts, ind .. "  " .. tostring(k) .. " = " .. tostring(val))
+			end
+		end
+		return table.concat(parts, "\n")
+	elseif t == "function" then
+		return "<function>"
+	elseif t == "userdata" then
+		return "<userdata>"
+	end
+	return tostring(v)
+end
+
+local function atlasImage(name)
+	if not name or not AssetRegistry then return nil end
+	local imgs = AssetRegistry.Images
+	if type(imgs) ~= "table" then return nil end
+	local v = imgs[name]
+	if type(v) == "string" then return v end
+	return nil
+end
+
+local function deepHas(t, needle, depth)
+	if type(t) ~= "table" or (depth or 0) > 6 then return false end
+	for _, v in pairs(t) do
+		if v == needle then return true end
+		if type(v) == "table" and deepHas(v, needle, (depth or 0) + 1) then return true end
+	end
+	return false
+end
+
+-- ---------- gear sources (mirror of ItemArtCatalog.gearSources) ----------
+local function gearSources(gearId, def)
+	local out = {}
+	local RC = RaidConfig
+	if RC and type(RC.Raids) == "table" then
+		for _, rid in ipairs(RC.Order or {}) do
+			local raid = RC.Raids[rid]
+			if type(raid) == "table" and type(raid.gearPool) == "table"
+				and table.find(raid.gearPool, gearId) then
+				local wname = (RC.WorldNames and RC.WorldNames[raid.world]) or ("World " .. tostring(raid.world))
+				table.insert(out, string.format("%s Raid · %s-%s", wname, tostring(raid.world), tostring(raid.index or 0)))
+			end
+		end
+	end
+	local wb = def and def.worldBoss
+	if wb and RC and type(RC.BossDropsByRank) == "table" then
+		local drops = RC.BossDropsByRank[wb]
+		if type(drops) == "table" and table.find(drops, gearId) then
+			local boss = ExpansionCat and ExpansionCat.Bosses and ExpansionCat.Bosses[wb]
+			table.insert(out, "World Boss · " .. ((boss and boss.name) or ("#" .. tostring(wb))))
+		end
+	end
+	if RC and type(RC.isWorldBossLegendGear) == "function" then
+		local ok, res = pcall(RC.isWorldBossLegendGear, def)
+		if ok and res then table.insert(out, "World Boss bonus · Legendary only") end
+	end
+	if ExpansionCat and type(ExpansionCat.GateRewards) == "table" and deepHas(ExpansionCat.GateRewards, gearId) then
+		table.insert(out, "Gate Reward (Expansion)")
+	end
+	if type(GamePasses) == "table" and deepHas(GamePasses, gearId) then
+		table.insert(out, "GamePass / Starter Pack")
+	end
+	if #out == 0 then table.insert(out, "No active battle drop") end
+	return out
+end
+
+-- ---------- collectors ----------
+local function collectUnits()
+	local list, seen = {}, {}
+	local UD = UnitDatabase
+	if not UD or type(UD.Units) ~= "table" then return list end
+	local function add(id)
+		if seen[id] then return end
+		seen[id] = true
+		local u = UD.Units[id]
+		if type(u) ~= "table" then return end
+		local img
+		if AssetRegistry then
+			img = (AssetRegistry.Profiles and AssetRegistry.Profiles[id])
+				or (AssetRegistry.CardProfiles and AssetRegistry.CardProfiles[id])
+		end
+		table.insert(list, {
+			id = id,
+			name = u.name or u.fullName or id,
+			fullName = u.fullName,
+			rarity = u.rarity,
+			element = u.element,
+			class = u.class,
+			world = u.world,
+			hp = u.hp, atk = u.atk, def = u.def, speed = u.speed,
+			mineralCost = u.mineralCost,
+			basicName = u.basicName,
+			ultName = u.ultName, ultMult = u.ultMult,
+			playable = u.playable,
+			image = img,
+		})
+	end
+	for _, id in ipairs(UD.Order or {}) do add(id) end
+	for id in pairs(UD.Units) do add(id) end
+	return list
+end
+
+local function collectGear()
+	local list = {}
+	local RC = RaidConfig
+	if not RC or type(RC.Gear) ~= "table" then return list end
+	local ids = {}
+	for id in pairs(RC.Gear) do table.insert(ids, id) end
+	table.sort(ids)
+	for _, id in ipairs(ids) do
+		local g = RC.Gear[id]
+		if type(g) == "table" then
+			local atlas = g.iconAtlas or "Items"
+			table.insert(list, {
+				id = id,
+				name = g.name or id,
+				slot = g.slot,
+				world = g.world,
+				exclusive = g.exclusive,
+				worldBoss = g.worldBoss,
+				mainStat = g.mainStat,
+				mainRange = g.mainRange,
+				perk = g.perk,
+				perk2 = g.perk2,
+				extra = g.extra,
+				noSub = g.noSub,
+				devOnly = g.devOnly,
+				icon = g.icon,
+				iconAtlas = atlas,
+				image = atlasImage(atlas),
+				sources = gearSources(id, g),
+			})
+		end
+	end
+	return list
+end
+
+local function collectMaterials()
+	local list = {}
+	local RC = RaidConfig
+	if not RC or type(RC.Materials) ~= "table" then return list end
+	local ids = {}
+	for id in pairs(RC.Materials) do table.insert(ids, id) end
+	table.sort(ids)
+	for _, id in ipairs(ids) do
+		local m = RC.Materials[id]
+		if type(m) == "table" then
+			local atlas = m.iconAtlas or "Items"
+			table.insert(list, {
+				id = id,
+				name = m.name or id,
+				rarity = m.rarity,
+				world = m.world,
+				icon = m.icon,
+				iconAtlas = atlas,
+				image = atlasImage(atlas),
+			})
+		end
+	end
+	return list
+end
+
+-- ---------- text builder ----------
+local function buildText()
+	local L = {}
+	local function add(s) table.insert(L, s or "") end
+
+	add("============================================================")
+	add(" 2K | PIXEL RANGER - FULL GAME DATA DUMP")
+	add(" PlaceId : " .. tostring(game.PlaceId))
+	add(" Time    : " .. os.date("%Y-%m-%d %H:%M:%S"))
+	add("============================================================")
+	add("")
+
+	-- UNITS
+	local units = collectUnits()
+	add(string.format("[1] UNITS  (%d)", #units))
+	add("------------------------------------------------------------")
+	for i, u in ipairs(units) do
+		add(string.format("#%d  %s", i, tostring(u.id)))
+		add("  Name      : " .. tostring(u.name))
+		if u.fullName and u.fullName ~= u.name then add("  FullName  : " .. tostring(u.fullName)) end
+		add("  Rarity    : " .. tostring(u.rarity))
+		add("  Element   : " .. tostring(u.element))
+		add("  Type/Class: " .. tostring(u.class))
+		add("  World     : " .. tostring(u.world))
+		add(string.format("  Stats     : HP %s | ATK %s | DEF %s | SPD %s",
+			tostring(u.hp), tostring(u.atk), tostring(u.def), tostring(u.speed)))
+		add("  Cost      : " .. tostring(u.mineralCost))
+		add("  Basic     : " .. tostring(u.basicName))
+		add(string.format("  Ultimate  : %s (x%s)", tostring(u.ultName), tostring(u.ultMult)))
+		add("  Playable  : " .. tostring(u.playable))
+		add("  Image     : " .. (u.image and tostring(u.image) or "n/a"))
+		add("")
+	end
+
+	-- GEAR
+	local gear = collectGear()
+	add(string.format("[2] GEAR  (%d)", #gear))
+	add("------------------------------------------------------------")
+	for i, g in ipairs(gear) do
+		add(string.format("#%d  %s", i, tostring(g.id)))
+		add("  Name    : " .. tostring(g.name))
+		add("  Slot    : " .. tostring(g.slot))
+		add("  World   : " .. tostring(g.world))
+		if g.exclusive then add("  Rarity  : Exclusive") end
+		if g.worldBoss then add("  WorldBoss: " .. tostring(g.worldBoss)) end
+		if g.mainStat then add("  MainStat: " .. tostring(g.mainStat)) end
+		if type(g.mainRange) == "table" then
+			add(string.format("  MainRange: %s - %s", tostring(g.mainRange[1]), tostring(g.mainRange[2])))
+		end
+		if type(g.perk) == "table" then
+			add(string.format("  Perk    : %s %s%%", tostring(g.perk.stat), tostring(g.perk.value)))
+		end
+		if type(g.perk2) == "table" then
+			add(string.format("  Perk2   : %s %s%%", tostring(g.perk2.stat), tostring(g.perk2.value)))
+		end
+		if type(g.extra) == "table" then
+			for _, e in ipairs(g.extra) do
+				if type(e) == "table" then
+					add(string.format("  Bonus   : %s %s%%", tostring(e.stat), tostring(e.value)))
+				end
+			end
+		end
+		if g.noSub then add("  Sub     : none") end
+		if g.devOnly then add("  NOTE    : DEV ONLY") end
+		add(string.format("  Icon    : %s  (atlas %s, cell %s)",
+			g.image and tostring(g.image) or "n/a", tostring(g.iconAtlas), tostring(g.icon)))
+		add("  How to get:")
+		for _, s in ipairs(g.sources) do add("    - " .. s) end
+		add("")
+	end
+
+	-- MATERIALS
+	local mats = collectMaterials()
+	add(string.format("[3] MATERIALS  (%d)", #mats))
+	add("------------------------------------------------------------")
+	for i, m in ipairs(mats) do
+		add(string.format("#%d  %s", i, tostring(m.id)))
+		add("  Name   : " .. tostring(m.name))
+		add("  Rarity : " .. tostring(m.rarity))
+		add("  World  : " .. tostring(m.world))
+		add(string.format("  Icon   : %s  (atlas %s, cell %s)",
+			m.image and tostring(m.image) or "n/a", tostring(m.iconAtlas), tostring(m.icon)))
+		add("")
+	end
+
+	-- DAMAGE TYPES
+	add("[4] DAMAGE TYPES / COMBAT RULES")
+	add("------------------------------------------------------------")
+	add("Crit      : โอกาสติดคริจาก stat 'crit' (%), ตัวคูณจาก 'critDmg' (%)")
+	add("            ค่าจริงทั้งหมดอยู่ใน BalanceConfig.Damage ด้านล่าง")
+	add("Effective : ธาตุได้เปรียบ/เสียเปรียบ (element advantage)")
+	add("            กฎธาตุอยู่ใน ElementTags / ElementTrials ด้านล่าง")
+	add("Lifesteal : ฟื้น HP เป็น % ของดาเมจที่ทำได้")
+	add("Mineral   : ค่าแร่ธาตุ (ใช้ deploy/อัปเกรด) - ค่าลบ = ลด")
+	add("")
+	add("-- StatCalculator.SpecialStats --")
+	add(ser(StatCalculator and StatCalculator.SpecialStats or {}, "  "))
+	add("")
+	add("-- BalanceConfig.Damage --")
+	add(ser(BalanceConfig and BalanceConfig.Damage or {}, "  "))
+	add("")
+	add("-- BalanceConfig.DotTick / Knockback --")
+	add("  DotTick   = " .. tostring(BalanceConfig and BalanceConfig.DotTick))
+	add("  Knockback = " .. ser(BalanceConfig and BalanceConfig.Knockback or {}, "  "))
+	add("")
+	add("-- ElementTags (Client) --")
+	add(ser(ElementTags or {}, "  "))
+	add("")
+	add("-- ElementTrials (Config) --")
+	add(ser(ElementTrials or {}, "  "))
+	add("")
+	add("-- RaidConfig.GearRarity --")
+	add(ser(RaidConfig and RaidConfig.GearRarity or {}, "  "))
+	add("")
+	add("-- RaidConfig.SubStats --")
+	add(ser(RaidConfig and RaidConfig.SubStats or {}, "  "))
+	add("")
+	add("-- RaidConfig.GearSlots --")
+	add(ser(RaidConfig and RaidConfig.GearSlots or {}, "  "))
+	add("")
+	add("============================================================")
+	add(" END OF DUMP")
+	add("============================================================")
+
+	return table.concat(L, "\n")
+end
+
+-- ---------- UI ----------
+local UI = loadstring(game:HttpGet("https://ai.zeinstore.xyz/prism.luau"))()
+Hub.UI = UI
+
+function Hub.Stop()
+	Hub.Running = false
+	for _, c in ipairs(Hub.Conns) do pcall(function() c:Disconnect() end) end
+	pcall(function() UI:Destroy() end)
+end
+
+UI:SetTitle("2K | Pixel Ranger · Data Collector")
+
+local Tab = UI:Tab("DATA")
+local S = Tab:Section("เก็บข้อมูลเกม")
+
+local statusLabel
+local function setStatus(txt)
+	if statusLabel and statusLabel.Set then pcall(function() statusLabel:Set(txt) end) end
+end
+
+S:Button({
+	Name = "สแกนข้อมูลทั้งหมด",
+	Desc = "Units / Gear / Materials / Damage Types",
+	Callback = function()
+		local ok, res = pcall(buildText)
+		if ok then
+			Hub.DataText = res
+			local lines = 0
+			for _ in string.gmatch(res, "\n") do lines = lines + 1 end
+			UI:Notify({ Title = "สแกนเสร็จ", Text = string.format("%d บรรทัด · %d ตัวอักษร", lines, #res), Duration = 4 })
+			setStatus(string.format("พร้อมบันทึก (%d ตัวอักษร)", #res))
+		else
+			UI:Notify({ Title = "Error", Text = tostring(res), Duration = 5 })
+		end
+	end,
+})
+
+S:Button({
+	Name = "บันทึกเป็น .txt",
+	Desc = "เซฟลงเครื่อง (writefile)",
+	Callback = function()
+		if Hub.DataText == "" then
+			local ok, res = pcall(buildText)
+			if ok then Hub.DataText = res end
+		end
+		if Hub.DataText == "" then
+			UI:Notify({ Title = "ไม่มีข้อมูล", Text = "กดสแกนก่อน", Duration = 4 })
+			return
+		end
+		local fname = "2K_PixelRanger_Data.txt"
+		if writefile then
+			local ok, err = pcall(writefile, fname, Hub.DataText)
+			if ok then
+				UI:Notify({ Title = "บันทึกแล้ว", Text = fname, Duration = 5 })
+				setStatus("บันทึก: " .. fname)
+			else
+				UI:Notify({ Title = "writefile ล้มเหลว", Text = tostring(err), Duration = 5 })
+			end
+		elseif setclipboard then
+			pcall(setclipboard, Hub.DataText)
+			UI:Notify({ Title = "ไม่มี writefile", Text = "คัดลอกลงคลิปบอร์ดแทนแล้ว", Duration = 5 })
+		else
+			UI:Notify({ Title = "ไม่รองรับ", Text = "executor นี้ไม่มี writefile", Duration = 5 })
+		end
+	end,
+})
+
+S:Button({
+	Name = "คัดลอกไปคลิปบอร์ด",
+	Callback = function()
+		if Hub.DataText == "" then
+			local ok, res = pcall(buildText)
+			if ok then Hub.DataText = res end
+		end
+		if setclipboard then
+			pcall(setclipboard, Hub.DataText)
+			UI:Notify({ Title = "คัดลอกแล้ว", Text = string.format("%d ตัวอักษร", #Hub.DataText), Duration = 4 })
+		else
+			UI:Notify({ Title = "ไม่รองรับ", Text = "ไม่มี setclipboard", Duration = 4 })
+		end
+	end,
+})
+
+S:Label("กด 'สแกนข้อมูลทั้งหมด' แล้วจึง 'บันทึกเป็น .txt'")
+
+UI:AddSettingsTab()
+UI:Toggle(true)
