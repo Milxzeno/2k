@@ -1,0 +1,948 @@
+-- ============================================================
+-- 2K | [UPD] พิกเซลเรนเจอร์ · v5 (FIX RESTART + WEBHOOK + ช่องใส่ WEBHOOK)
+-- ยืนยันจากไคลเอนต์จริง (เทสต์สดในเกมแล้ว):
+--   * HttpService:PostAsync = "blocked" → ต้องใช้ request / http_request (ได้ 204 OK)
+--   * GameRequest:InvokeServer("StartInfinity", 2) -> {ok=true} → Pirate Harbor
+--   * BattleState init payload มี: stage="infinity-2", infinity=true,
+--     infinityMap=2, worldBoss, gate, raid, ranked, sandbox, name
+--   * BattleScreen.Visible = true ตลอด → ต้องดูที่ Battlefield.Visible (ต้นเหตุ restart ไม่ทำงาน)
+--   * ExpansionCatalog.Bosses = world-boss-1..10 (Shukako..Jubiro)
+--   * InfinityConfig.Maps = 1 Shibuya / 2 Pirate Harbor / 3 Cairo / 4 Tournament
+-- ============================================================
+if getgenv().TwoK and getgenv().TwoK.Stop then pcall(getgenv().TwoK.Stop) end
+
+local PL   = game:GetService("Players")
+local LP   = PL.LocalPlayer
+local UIS  = game:GetService("UserInputService")
+local Http = game:GetService("HttpService")
+
+local DEFAULT_WEBHOOK = "https://discord.com/api/webhooks/1503447849503948830/vLyopbZ157dg_K-jujUqag46_YoS5q5NKrLslUX3T7PoD-vKTqFO8Kt5BvMg4GKr5lLW"
+
+local Hub = {
+	Running = true, Flags = {}, Conns = {},
+	Busy = false, ReqLock = false, GateBusy = false,
+	Mode = nil,          -- {kind=, id=} ของรอบที่ "กำลังเล่นจริง" (จับจาก BattleState init)
+	BattleStart = 0,     -- os.clock() ตอนเริ่มรอบ
+	LastStart = 0,
+	WBCursor = 0,
+	ReturnTo = nil,
+	InBattle = false,
+	WebhookURL = DEFAULT_WEBHOOK,
+	LastPost = 0,
+	RewardSeen = false,
+}
+getgenv().TwoK = Hub
+
+-- ================== HTTP (ใช้ request/http_request) ==================
+local function httpPost(url, bodyString)
+	if type(url) ~= "string" or url == "" then return false, "no url" end
+	local headers = { ["Content-Type"] = "application/json" }
+	local g = getgenv()
+	local tries = {}
+	if type(g.request) == "function" then
+		tries[#tries + 1] = function()
+			local r = g.request({ Url = url, Method = "POST", Headers = headers, Body = bodyString })
+			return r and r.StatusCode
+		end
+	end
+	if type(g.http_request) == "function" then
+		tries[#tries + 1] = function()
+			local r = g.http_request({ Url = url, Method = "POST", Headers = headers, Body = bodyString })
+			return r and r.StatusCode
+		end
+	end
+	if type(g.http) == "table" and type(g.http.request) == "function" then
+		tries[#tries + 1] = function()
+			local r = g.http.request({ Url = url, Method = "POST", Headers = headers, Body = bodyString })
+			return r and r.StatusCode
+		end
+	end
+	if type(g.syn) == "table" and type(g.syn.request) == "function" then
+		tries[#tries + 1] = function()
+			local r = g.syn.request({ Url = url, Method = "POST", Headers = headers, Body = bodyString })
+			return r and r.StatusCode
+		end
+	end
+	local lastErr = "no http function"
+	for _, fn in ipairs(tries) do
+		local ok, code = pcall(fn)
+		if ok and tonumber(code) and tonumber(code) >= 200 and tonumber(code) < 300 then
+			return true, tonumber(code)
+		elseif not ok then
+			lastErr = tostring(code)
+		elseif tonumber(code) then
+			lastErr = "HTTP " .. tostring(code)
+		end
+	end
+	return false, lastErr
+end
+
+local function postWebhook(content)
+	if Hub.WebhookURL == "" then return false, "ยังไม่ได้ใส่ Webhook URL" end
+	local ok, body = pcall(function()
+		return Http:JSONEncode({
+			username = "2K Pixel Ranger",
+			content = tostring(content),
+			allowed_mentions = { parse = {} },
+		})
+	end)
+	if not ok then return false, "JSONEncode " .. tostring(body) end
+	-- กัน rate limit: ห่างกันอย่างน้อย 1.5 วิ
+	local gap = os.clock() - Hub.LastPost
+	if gap < 1.5 then task.wait(1.5 - gap) end
+	Hub.LastPost = os.clock()
+	return httpPost(Hub.WebhookURL, body)
+end
+
+local function postWebhookAsync(content)
+	task.spawn(function() pcall(postWebhook, content) end)
+end
+
+-- ================== ข้อมูล ==================
+local INFINITY_MAPS = {
+	{ index = 1, name = "Shibuya Night",       diff = "NORMAL"    },
+	{ index = 2, name = "Pirate Harbor",       diff = "HARD"      },
+	{ index = 3, name = "Cairo Nights",        diff = "VERY HARD" },
+	{ index = 4, name = "Tournament of Might", diff = "NIGHTMARE" },
+}
+local WORLD_BOSSES = {
+	{ id = "world-boss-1",  name = "Shukako",  rank = 1  },
+	{ id = "world-boss-2",  name = "Matatabo", rank = 2  },
+	{ id = "world-boss-3",  name = "Isobo",    rank = 3  },
+	{ id = "world-boss-4",  name = "Songoro",  rank = 4  },
+	{ id = "world-boss-5",  name = "Kokuro",   rank = 5  },
+	{ id = "world-boss-6",  name = "Saikan",   rank = 6  },
+	{ id = "world-boss-7",  name = "Chomai",   rank = 7  },
+	{ id = "world-boss-8",  name = "Gyuko",    rank = 8  },
+	{ id = "world-boss-9",  name = "Kurana",   rank = 9  },
+	{ id = "world-boss-10", name = "Jubiro",   rank = 10 },
+}
+local function wbById(id)
+	for _, b in ipairs(WORLD_BOSSES) do if b.id == id then return b end end
+end
+local function infByIndex(i)
+	for _, m in ipairs(INFINITY_MAPS) do if m.index == i then return m end end
+end
+local START_ACTION = {
+	infinity = "StartInfinity", worldBoss = "StartWorldBoss",
+	raid = "StartRaid", story = "StartStory", gate = "EnterGate",
+}
+
+-- ================== UI HANDLES ==================
+local StatusLabel, RootFrame, BodyFrame
+local function setStatus(txt)
+	if StatusLabel then StatusLabel.Text = tostring(txt) end
+	print("[2K] " .. tostring(txt))
+end
+local function notify(a, b)
+	setStatus(tostring(a) .. (b and (" — " .. tostring(b)) or ""))
+end
+
+-- ================== REMOTES ==================
+local G2D = game:GetService("ReplicatedStorage"):FindFirstChild("Game2D")
+local Rem = G2D and G2D:FindFirstChild("Remotes")
+local GR  = Rem and Rem:FindFirstChild("GameRequest")
+local GE  = Rem and Rem:FindFirstChild("GameEvent")
+local BS  = Rem and Rem:FindFirstChild("BattleState")
+
+-- ================== REQUEST ==================
+local function request(action, ...)
+	if not GR then return { ok = false, err = "no GameRequest" } end
+	local args = table.pack(...)
+	local t0 = os.clock()
+	while Hub.ReqLock and (os.clock() - t0) < 8 do task.wait(0.05) end
+	if Hub.ReqLock then return { ok = false, err = "request busy" } end
+	Hub.ReqLock = true
+	local ok, res = pcall(function()
+		return GR:InvokeServer(action, table.unpack(args, 1, args.n))
+	end)
+	Hub.ReqLock = false
+	if not ok then return { ok = false, err = tostring(res) } end
+	if typeof(res) ~= "table" then return { ok = false, err = "bad response: " .. tostring(res) } end
+	return res
+end
+
+-- ================== STATE ==================
+-- สำคัญ: BattleScreen.Visible = true ตลอด ต้องดูที่ Battlefield
+local function isInBattle()
+	local pg = LP:FindFirstChild("PlayerGui")
+	local g = pg and pg:FindFirstChild("Game2D")
+	local bs = g and g:FindFirstChild("BattleScreen")
+	if not bs then return false end
+	local bf = bs:FindFirstChild("Battlefield")
+	if bf and bf:IsA("GuiObject") then return bf.Visible end
+	local hud = bs:FindFirstChild("HUD")
+	if hud and hud:IsA("GuiObject") then return hud.Visible end
+	return Hub.InBattle == true
+end
+
+local function modeFromInfo(info)
+	if typeof(info) ~= "table" then return nil end
+	if info.gate then
+		local k = "red"
+		if type(info.gate) == "table" and info.gate.kind then k = tostring(info.gate.kind) end
+		return { kind = "gate", id = k }
+	end
+	if info.infinity then
+		return { kind = "infinity", id = tonumber(info.infinityMap) or 1 }
+	end
+	if info.worldBoss then return { kind = "worldBoss", id = tostring(info.stage) } end
+	if info.raid then return { kind = "raid", id = tostring(info.stage) } end
+	if info.ranked or info.arena or info.sandbox or info.guildBoss then return nil end
+	if info.stage then return { kind = "story", id = tostring(info.stage) } end
+	return nil
+end
+
+local function modeLabel(m)
+	if not m or m.id == nil then return "ไม่มีโหมด" end
+	if m.kind == "infinity" then
+		local d = infByIndex(tonumber(m.id) or 0)
+		return "Infinity · " .. (d and d.name or ("#" .. tostring(m.id)))
+	elseif m.kind == "worldBoss" then
+		local b = wbById(tostring(m.id))
+		return "World Boss · " .. (b and b.name or tostring(m.id))
+	elseif m.kind == "gate" then
+		return "Gate (" .. tostring(m.id) .. ")"
+	elseif m.kind == "raid" then
+		return "Raid · " .. tostring(m.id)
+	elseif m.kind == "story" then
+		return "Story · " .. tostring(m.id)
+	end
+	return tostring(m.kind) .. " " .. tostring(m.id)
+end
+
+-- ================== START / LEAVE ==================
+local function startMode(m)
+	if not m or m.id == nil then return false, "ไม่มี id — ยกเลิก (กันเด้งด่านแรก)" end
+	local act = START_ACTION[m.kind]
+	if not act then return false, "ไม่รู้จักโหมด " .. tostring(m.kind) end
+	local res = request(act, m.id)
+	if res.ok then
+		Hub.Mode = { kind = m.kind, id = m.id }
+		Hub.LastStart = os.clock()
+		return true, modeLabel(Hub.Mode)
+	end
+	return false, tostring(res.err or res.error or "เซิร์ฟเวอร์ปฏิเสธ")
+end
+
+local function leaveBattle()
+	return request("LeaveBattle").ok
+end
+
+-- ================== REWARD FORMAT ==================
+local function addList(out, list, prefix)
+	if typeof(list) ~= "table" then return end
+	local n = 0
+	for k, v in pairs(list) do
+		if typeof(v) == "table" then
+			local name = v.name or v.id or v.unit or v.item or tostring(k)
+			local amt = v.amount or v.count or v.qty or v.star or v.value
+			out[#out + 1] = prefix .. "**" .. tostring(name) .. "**" .. (amt and (" ×" .. tostring(amt)) or "")
+		else
+			out[#out + 1] = prefix .. tostring(k) .. (type(v) == "number" and (" ×" .. tostring(v)) or (" = " .. tostring(v)))
+		end
+		n = n + 1
+		if n >= 14 then break end
+	end
+end
+
+local function rewardMessage(p, label)
+	local out = { "**🏆 จบรอบ — " .. tostring(label) .. "**" }
+	if typeof(p) ~= "table" then
+		out[#out + 1] = "`" .. tostring(p) .. "`"
+		return table.concat(out, "\n")
+	end
+	if p.won ~= nil then out[#out + 1] = "ผล: " .. (p.won and "ชนะ ✅" or "แพ้ ❌") end
+	if p.promoted then out[#out + 1] = "⬆️ เลื่อนแรงค์!" end
+	if p.newBest then out[#out + 1] = "⭐ NEW BEST!" end
+	if p.waves then out[#out + 1] = "Waves: `" .. tostring(p.waves) .. "`" end
+	if p.gold then out[#out + 1] = "Gold: `+" .. tostring(p.gold) .. "`" end
+	if p.gems then out[#out + 1] = "Gems: `+" .. tostring(p.gems) .. "`" end
+	if p.exp then out[#out + 1] = "EXP: `+" .. tostring(p.exp) .. "`" end
+	if p.teamExp then out[#out + 1] = "Team EXP: `+" .. tostring(p.teamExp) .. "`" end
+	if p.xpStars then out[#out + 1] = "XP Stars: `+" .. tostring(p.xpStars) .. "`" end
+	if p.rating then out[#out + 1] = "Rating: `" .. tostring(p.rating) .. "`" end
+	if p.delta then out[#out + 1] = "Rating Δ: `" .. tostring(p.delta) .. "`" end
+	if p.points then out[#out + 1] = "Points: `" .. tostring(p.points) .. "`" end
+	if p.damage then out[#out + 1] = "Damage: `" .. tostring(p.damage) .. "`" end
+	addList(out, p.levelUps, "• LvUP: ")
+	addList(out, p.units, "• Unit: ")
+	addList(out, p.unlocked, "• ปลดล็อก: ")
+	addList(out, p.materials, "• วัสดุ: ")
+	addList(out, p.gear, "• Gear: ")
+	if #out == 1 then
+		local ks = {}
+		for k in pairs(p) do ks[#ks + 1] = tostring(k) end
+		table.sort(ks)
+		for i = 1, math.min(#ks, 12) do
+			local v = p[ks[i]]
+			if typeof(v) ~= "table" then out[#out + 1] = "• " .. ks[i] .. ": `" .. tostring(v) .. "`" end
+		end
+	end
+	return table.concat(out, "\n")
+end
+
+-- ================== RESTART ==================
+local function restartNow(reason)
+	if Hub.Busy then return end
+	local m = Hub.Mode
+	if not m or m.id == nil then
+		setStatus("Restart ข้าม: ยังไม่รู้โหมดปัจจุบัน")
+		return
+	end
+	Hub.Busy = true
+	Hub.BattleStart = os.clock()   -- รีเซ็ตทันที กันยิงซ้ำรัว ๆ
+	setStatus("⏱ Restart (" .. tostring(reason) .. ") → " .. modeLabel(m))
+	leaveBattle()
+	task.wait(1.6)
+	local ok, label = startMode(m)
+	Hub.Busy = false
+	if ok then
+		setStatus("Restart สำเร็จ → " .. label)
+	else
+		setStatus("Restart ล้มเหลว: " .. tostring(label))
+	end
+end
+
+local function nextWorldBoss()
+	local sel = Hub.Flags.WBBosses
+	if typeof(sel) ~= "table" then return nil end
+	local list = {}
+	for _, b in ipairs(WORLD_BOSSES) do
+		if sel[b.id] then list[#list + 1] = b end
+	end
+	if #list == 0 then return nil end
+	Hub.WBCursor = (Hub.WBCursor % #list) + 1
+	return list[Hub.WBCursor]
+end
+
+-- ================== RED GATE ==================
+local function handleRedGate(g)
+	if Hub.GateBusy then return end
+	Hub.GateBusy = true
+	Hub.Busy = true
+	Hub.RewardSeen = false
+	local prev = Hub.Mode and { kind = Hub.Mode.kind, id = Hub.Mode.id } or nil
+	Hub.ReturnTo = prev
+	local left = math.max(0, (tonumber(g.closesAt) or os.time()) - (tonumber(g.now) or os.time()))
+	notify("🚪 GATE เปิด", "จาก " .. modeLabel(prev) .. " · เหลือ " .. left .. " วิ")
+	postWebhookAsync("**🚪 Gate เปิด**\n`" .. modeLabel(prev) .. "` → Gate\nเหลือ " .. left .. " วิ")
+	leaveBattle()
+	task.wait(1.5)
+	local okG, errG = startMode({ kind = "gate", id = tostring(g.kind or "red") })
+	if not okG then
+		notify("Gate เข้าไม่ได้", errG)
+		Hub.GateBusy = false; Hub.Busy = false
+		return
+	end
+	local deadline = os.clock() + left + 45
+	local entered = false
+	while Hub.Running and os.clock() < deadline do
+		if isInBattle() then entered = true
+		elseif entered then break end
+		if Hub.RewardSeen then break end
+		task.wait(0.6)
+	end
+	leaveBattle()
+	task.wait(1.6)
+	if Hub.ReturnTo and Hub.ReturnTo.id ~= nil then
+		local okB, lb = startMode({ kind = Hub.ReturnTo.kind, id = Hub.ReturnTo.id })
+		notify("↩️ กลับโหมดเดิม", tostring(lb))
+	else
+		setStatus("Gate เสร็จ — ไม่มีโหมดเดิมให้กลับ")
+	end
+	Hub.ReturnTo = nil
+	Hub.GateBusy = false
+	Hub.Busy = false
+end
+
+-- ================== EVENTS ==================
+-- จับโหมดจริงจาก init (สำคัญที่สุด: ทำให้ restart ทำงานแม้ผู้เล่นเริ่มเองในเกม)
+if BS then
+	Hub.Conns[#Hub.Conns + 1] = BS.OnClientEvent:Connect(function(payload)
+		if typeof(payload) ~= "table" then return end
+		if typeof(payload.init) == "table" then
+			Hub.InBattle = true
+			if not Hub.GateBusy then
+				local m = modeFromInfo(payload.init)
+				if m then
+					Hub.Mode = m
+					Hub.BattleStart = os.clock()
+					setStatus("เข้าโหมด: " .. modeLabel(m))
+				end
+			end
+		end
+	end)
+end
+
+if GE then
+	Hub.Conns[#Hub.Conns + 1] = GE.OnClientEvent:Connect(function(tag, payload)
+		tag = tostring(tag)
+		if tag == "BattleReward" then
+			Hub.RewardSeen = true
+			local label = modeLabel(Hub.Mode)
+			task.spawn(function()
+				local ok = postWebhook(rewardMessage(payload, label))
+				setStatus(ok and ("ส่ง Reward → Webhook (" .. label .. ")")
+					or ("จบรอบ: " .. label .. " (webhook ล้มเหลว)"))
+			end)
+			return
+		end
+		if tag == "GateOpen" then
+			local g = payload and (payload.gate or payload)
+			if typeof(g) == "table" and g.open and Hub.Flags.AutoGate then
+				task.spawn(function()
+					local ok = pcall(handleRedGate, g)
+					if not ok then Hub.GateBusy = false; Hub.Busy = false end
+				end)
+			end
+		end
+	end)
+end
+
+-- ================== SCHEDULER ==================
+task.spawn(function()
+	local gatePoll = 0
+	while Hub.Running do
+		local ok, err = pcall(function()
+			if Hub.Busy or Hub.GateBusy then return end
+
+			-- 1) Gate watcher
+			if Hub.Flags.AutoGate and (os.clock() - gatePoll) > 6 then
+				gatePoll = os.clock()
+				local info = request("GateInfo")
+				local g = info and info.gate
+				if typeof(g) == "table" and g.open then
+					task.spawn(function()
+						local ok2 = pcall(handleRedGate, g)
+						if not ok2 then Hub.GateBusy = false; Hub.Busy = false end
+					end)
+					return
+				end
+			end
+
+			-- 2) AUTO RESTART ตามเวลา (ไม่พึ่ง isInBattle แล้ว)
+			if Hub.Flags.AutoRestart and Hub.Mode and Hub.Mode.id ~= nil then
+				local mins = tonumber(Hub.Flags.RestartMins) or 0
+				if mins > 0 and Hub.BattleStart > 0 then
+					if (os.clock() - Hub.BattleStart) >= mins * 60 then
+						task.spawn(function() restartNow("ครบ " .. mins .. " นาที") end)
+						return
+					end
+				end
+			end
+
+			-- 3) จบรอบแล้ว → เริ่มใหม่ (ถ้าเปิด)
+			if Hub.Flags.AutoNext and Hub.Mode and Hub.Mode.id ~= nil then
+				if not isInBattle() and (os.clock() - Hub.LastStart) > 12 then
+					local m = Hub.Mode
+					if Hub.Flags.AutoWB and (m.kind == "worldBoss" or Hub.Flags.WBPriority) then
+						local b = nextWorldBoss()
+						if b then
+							local okS, msgS = startMode({ kind = "worldBoss", id = b.id })
+							setStatus(okS and ("Auto World Boss → " .. b.name) or ("WB ล้มเหลว: " .. tostring(msgS)))
+							return
+						end
+					end
+					local okS, msgS = startMode(m)
+					setStatus(okS and ("เริ่มรอบใหม่ → " .. tostring(msgS)) or ("เริ่มไม่สำเร็จ: " .. tostring(msgS)))
+					return
+				end
+			end
+		end)
+		if not ok then setStatus("scheduler: " .. tostring(err)) end
+		task.wait(1)
+	end
+end)
+
+-- ================== UI ==================
+local function buildUI()
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "2K_AutoModes"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 999
+	gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+
+	local root = Instance.new("Frame")
+	root.Size = UDim2.new(0, 340, 0, 470)
+	root.Position = UDim2.new(0, 10, 0, 50)
+	root.BackgroundColor3 = Color3.fromRGB(19, 19, 26)
+	root.BorderSizePixel = 0
+	root.Active = true
+	root.Parent = gui
+	RootFrame = root
+	local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 12); rc.Parent = root
+	local rs = Instance.new("UIStroke"); rs.Color = Color3.fromRGB(85, 255, 204); rs.Thickness = 2; rs.Transparency = 0.4; rs.Parent = root
+
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(1, 0, 0, 40)
+	bar.BackgroundTransparency = 1
+	bar.Parent = root
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -80, 1, 0)
+	title.Position = UDim2.new(0, 12, 0, 0)
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 13
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.TextColor3 = Color3.fromRGB(85, 255, 204)
+	title.Text = "2K · GATE / WB / INFINITY"
+	title.Parent = bar
+
+	local min = Instance.new("TextButton")
+	min.Size = UDim2.new(0, 30, 0, 30)
+	min.Position = UDim2.new(1, -72, 0, 5)
+	min.BackgroundColor3 = Color3.fromRGB(45, 45, 58)
+	min.BorderSizePixel = 0
+	min.Font = Enum.Font.GothamBold
+	min.TextSize = 18
+	min.TextColor3 = Color3.fromRGB(240, 240, 240)
+	min.Text = "−"
+	min.Parent = bar
+	local mc = Instance.new("UICorner"); mc.CornerRadius = UDim.new(0, 8); mc.Parent = min
+
+	local close = Instance.new("TextButton")
+	close.Size = UDim2.new(0, 30, 0, 30)
+	close.Position = UDim2.new(1, -38, 0, 5)
+	close.BackgroundColor3 = Color3.fromRGB(200, 55, 75)
+	close.BorderSizePixel = 0
+	close.Font = Enum.Font.GothamBold
+	close.TextSize = 16
+	close.TextColor3 = Color3.new(1, 1, 1)
+	close.Text = "×"
+	close.Parent = bar
+	local cc = Instance.new("UICorner"); cc.CornerRadius = UDim.new(0, 8); cc.Parent = close
+
+	local dragging, dragStart, startPos = false, nil, nil
+	bar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = Vector2.new(input.Position.X, input.Position.Y)
+			startPos = root.Position
+		end
+	end)
+	bar.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+	Hub.Conns[#Hub.Conns + 1] = UIS.InputChanged:Connect(function(input)
+		if dragging and dragStart then
+			local d = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+			root.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+
+	local body = Instance.new("ScrollingFrame")
+	body.Size = UDim2.new(1, -16, 1, -84)
+	body.Position = UDim2.new(0, 8, 0, 44)
+	body.BackgroundTransparency = 1
+	body.BorderSizePixel = 0
+	body.ScrollBarThickness = 4
+	body.ScrollBarImageColor3 = Color3.fromRGB(85, 255, 204)
+	body.CanvasSize = UDim2.new(0, 0, 0, 0)
+	body.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	body.Parent = root
+	BodyFrame = body
+	local ll = Instance.new("UIListLayout")
+	ll.Padding = UDim.new(0, 6)
+	ll.SortOrder = Enum.SortOrder.LayoutOrder
+	ll.Parent = body
+
+	StatusLabel = Instance.new("TextLabel")
+	StatusLabel.Size = UDim2.new(1, -16, 0, 34)
+	StatusLabel.Position = UDim2.new(0, 8, 1, -38)
+	StatusLabel.BackgroundTransparency = 1
+	StatusLabel.Font = Enum.Font.Gotham
+	StatusLabel.TextSize = 11
+	StatusLabel.TextWrapped = true
+	StatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+	StatusLabel.TextYAlignment = Enum.TextYAlignment.Top
+	StatusLabel.TextColor3 = Color3.fromRGB(255, 228, 120)
+	StatusLabel.Text = "พร้อมทำงาน..."
+	StatusLabel.Parent = root
+
+	local order = 0
+	local function nextOrder() order = order + 1; return order end
+
+	local function section(text)
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(1, 0, 0, 24)
+		l.BackgroundTransparency = 1
+		l.Font = Enum.Font.GothamBold
+		l.TextSize = 12
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.TextColor3 = Color3.fromRGB(85, 255, 204)
+		l.Text = text
+		l.LayoutOrder = nextOrder()
+		l.Parent = body
+	end
+
+	local function toggle(text, default, cb)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, 0, 0, 38)
+		b.BackgroundColor3 = Color3.fromRGB(34, 34, 46)
+		b.Font = Enum.Font.GothamMedium
+		b.TextSize = 12
+		b.TextXAlignment = Enum.TextXAlignment.Left
+		b.TextColor3 = Color3.fromRGB(235, 235, 240)
+		b.BorderSizePixel = 0
+		b.AutoButtonColor = false
+		b.Text = "  " .. text
+		b.LayoutOrder = nextOrder()
+		b.Parent = body
+		local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 8); c.Parent = b
+		local dot = Instance.new("Frame")
+		dot.Size = UDim2.new(0, 14, 0, 14)
+		dot.Position = UDim2.new(1, -24, 0.5, -7)
+		dot.BackgroundColor3 = default and Color3.fromRGB(85, 255, 204) or Color3.fromRGB(90, 90, 105)
+		dot.BorderSizePixel = 0
+		dot.Parent = b
+		local dc = Instance.new("UICorner"); dc.CornerRadius = UDim.new(1, 0); dc.Parent = dot
+		local state = default
+		b.Activated:Connect(function()
+			state = not state
+			dot.BackgroundColor3 = state and Color3.fromRGB(85, 255, 204) or Color3.fromRGB(90, 90, 105)
+			task.spawn(function() pcall(cb, state) end)
+		end)
+		return b
+	end
+
+	local function button(text, cb, color, h)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, 0, 0, h or 40)
+		b.BackgroundColor3 = color or Color3.fromRGB(45, 45, 58)
+		b.BorderSizePixel = 0
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 12
+		b.TextColor3 = Color3.new(1, 1, 1)
+		b.AutoButtonColor = false
+		b.Text = text
+		b.LayoutOrder = nextOrder()
+		b.Parent = body
+		local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 8); c.Parent = b
+		b.Activated:Connect(function() task.spawn(function() pcall(cb) end) end)
+		return b
+	end
+
+	local function slider(label, minV, maxV, default, cb)
+		local f = Instance.new("Frame")
+		f.Size = UDim2.new(1, 0, 0, 62)
+		f.BackgroundColor3 = Color3.fromRGB(34, 34, 46)
+		f.BorderSizePixel = 0
+		f.LayoutOrder = nextOrder()
+		f.Parent = body
+		local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(0, 8); fc.Parent = f
+
+		local value = default
+		local t = Instance.new("TextLabel")
+		t.Size = UDim2.new(1, -20, 0, 22)
+		t.Position = UDim2.new(0, 10, 0, 4)
+		t.BackgroundTransparency = 1
+		t.Font = Enum.Font.GothamMedium
+		t.TextSize = 12
+		t.TextXAlignment = Enum.TextXAlignment.Left
+		t.TextColor3 = Color3.fromRGB(235, 235, 240)
+		t.Text = label .. ": " .. tostring(value) .. " นาที"
+		t.Parent = f
+
+		local track = Instance.new("Frame")
+		track.Size = UDim2.new(1, -92, 0, 12)
+		track.Position = UDim2.new(0, 10, 0, 40)
+		track.BackgroundColor3 = Color3.fromRGB(70, 70, 88)
+		track.BorderSizePixel = 0
+		track.Parent = f
+		local tc = Instance.new("UICorner"); tc.CornerRadius = UDim.new(1, 0); tc.Parent = track
+
+		local fill = Instance.new("Frame")
+		fill.Size = UDim2.new((value - minV) / math.max(maxV - minV, 1), 0, 1, 0)
+		fill.BackgroundColor3 = Color3.fromRGB(85, 255, 204)
+		fill.BorderSizePixel = 0
+		fill.Parent = track
+		local fic = Instance.new("UICorner"); fic.CornerRadius = UDim.new(1, 0); fic.Parent = fill
+
+		local function setValue(v)
+			value = math.clamp(math.floor(v + 0.5), minV, maxV)
+			fill.Size = UDim2.new((value - minV) / math.max(maxV - minV, 1), 0, 1, 0)
+			t.Text = label .. ": " .. tostring(value) .. " นาที"
+			task.spawn(function() pcall(cb, value) end)
+		end
+		local dragging = false
+		track.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				local rel = math.clamp((input.Position.X - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+				setValue(minV + rel * (maxV - minV))
+			end
+		end)
+		track.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				local rel = math.clamp((input.Position.X - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+				setValue(minV + rel * (maxV - minV))
+			end
+		end)
+		UIS.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = false
+			end
+		end)
+
+		local minus = Instance.new("TextButton")
+		minus.Size = UDim2.new(0, 32, 0, 26)
+		minus.Position = UDim2.new(1, -76, 0, 33)
+		minus.BackgroundColor3 = Color3.fromRGB(58, 58, 74)
+		minus.BorderSizePixel = 0
+		minus.Font = Enum.Font.GothamBold
+		minus.TextSize = 16
+		minus.TextColor3 = Color3.new(1, 1, 1)
+		minus.Text = "−"
+		minus.Parent = f
+		local mnc = Instance.new("UICorner"); mnc.CornerRadius = UDim.new(0, 6); mnc.Parent = minus
+		minus.Activated:Connect(function() setValue(value - 1) end)
+
+		local plus = Instance.new("TextButton")
+		plus.Size = UDim2.new(0, 32, 0, 26)
+		plus.Position = UDim2.new(1, -40, 0, 33)
+		plus.BackgroundColor3 = Color3.fromRGB(58, 58, 74)
+		plus.BorderSizePixel = 0
+		plus.Font = Enum.Font.GothamBold
+		plus.TextSize = 16
+		plus.TextColor3 = Color3.new(1, 1, 1)
+		plus.Text = "+"
+		plus.Parent = f
+		local pnc = Instance.new("UICorner"); pnc.CornerRadius = UDim.new(0, 6); pnc.Parent = plus
+		plus.Activated:Connect(function() setValue(value + 1) end)
+		return f
+	end
+
+	local function dropdown(label, options, defaultIdx, cb)
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, 0, 0, 38)
+		btn.BackgroundColor3 = Color3.fromRGB(34, 34, 46)
+		btn.BorderSizePixel = 0
+		btn.Font = Enum.Font.GothamMedium
+		btn.TextSize = 12
+		btn.TextXAlignment = Enum.TextXAlignment.Left
+		btn.TextColor3 = Color3.fromRGB(235, 235, 240)
+		btn.AutoButtonColor = false
+		btn.LayoutOrder = nextOrder()
+		btn.Text = "  " .. label .. ": " .. tostring(options[defaultIdx])
+		btn.Parent = body
+		local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 8); c.Parent = btn
+		local holder = Instance.new("Frame")
+		holder.Size = UDim2.new(1, 0, 0, 0)
+		holder.BackgroundTransparency = 1
+		holder.ClipsDescendants = true
+		holder.LayoutOrder = nextOrder()
+		holder.Parent = body
+		local hl = Instance.new("UIListLayout"); hl.Padding = UDim.new(0, 4); hl.Parent = holder
+		local open = false
+		btn.Activated:Connect(function()
+			open = not open
+			holder.Size = UDim2.new(1, 0, 0, open and (#options * 34) or 0)
+		end)
+		for idx, opt in ipairs(options) do
+			local ob = Instance.new("TextButton")
+			ob.Size = UDim2.new(1, -8, 0, 30)
+			ob.BackgroundColor3 = Color3.fromRGB(26, 26, 36)
+			ob.BorderSizePixel = 0
+			ob.Font = Enum.Font.Gotham
+			ob.TextSize = 12
+			ob.TextXAlignment = Enum.TextXAlignment.Left
+			ob.TextColor3 = Color3.fromRGB(220, 220, 230)
+			ob.AutoButtonColor = false
+			ob.Text = "    " .. tostring(opt)
+			ob.Parent = holder
+			local oc = Instance.new("UICorner"); oc.CornerRadius = UDim.new(0, 6); oc.Parent = ob
+			ob.Activated:Connect(function()
+				btn.Text = "  " .. label .. ": " .. tostring(opt)
+				open = false
+				holder.Size = UDim2.new(1, 0, 0, 0)
+				task.spawn(function() pcall(cb, idx, opt) end)
+			end)
+		end
+		return btn
+	end
+
+	-- ===== WEBHOOK =====
+	section("🔔 DISCORD WEBHOOK")
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(1, 0, 0, 46)
+	box.BackgroundColor3 = Color3.fromRGB(26, 26, 36)
+	box.BorderSizePixel = 0
+	box.Font = Enum.Font.Code
+	box.TextSize = 10
+	box.TextWrapped = true
+	box.TextXAlignment = Enum.TextXAlignment.Left
+	box.TextYAlignment = Enum.TextYAlignment.Top
+	box.ClearTextOnFocus = false
+	box.TextColor3 = Color3.fromRGB(220, 220, 230)
+	box.PlaceholderText = "วางลิงก์ https://discord.com/api/webhooks/..."
+	box.Text = Hub.WebhookURL
+	box.LayoutOrder = nextOrder()
+	box.Parent = body
+	local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 8); bc.Parent = box
+	local bs2 = Instance.new("UIStroke"); bs2.Color = Color3.fromRGB(85, 255, 204); bs2.Thickness = 1; bs2.Transparency = 0.6; bs2.Parent = box
+	box.FocusLost:Connect(function()
+		local v = box.Text
+		if type(v) == "string" then
+			Hub.WebhookURL = (v:gsub("%s+", ""))
+			setStatus(Hub.WebhookURL ~= "" and "บันทึก Webhook URL แล้ว" or "ล้าง Webhook URL แล้ว")
+		end
+	end)
+
+	button("💾 บันทึก Webhook จากช่อง", function()
+		Hub.WebhookURL = (box.Text or ""):gsub("%s+", "")
+		if Hub.WebhookURL == "" then setStatus("ยังไม่ได้วางลิงก์") return end
+		setStatus("บันทึกแล้ว · " .. Hub.WebhookURL:sub(1, 46) .. "...")
+	end, Color3.fromRGB(48, 82, 128), 36)
+
+	button("📨 ทดสอบ Webhook", function()
+		local ok, code = postWebhook("**2K Pixel Ranger** · ทดสอบ Webhook สำเร็จ ✅ `" .. LP.Name .. "`")
+		setStatus(ok and ("Webhook OK (HTTP " .. tostring(code) .. ")") or ("Webhook ล้มเหลว: " .. tostring(code)))
+	end, Color3.fromRGB(52, 78, 120), 36)
+
+	-- ===== GATE =====
+	section("🚪 GATE")
+	toggle("Auto Gate (ออกไป → กลับโหมดเดิม)", false, function(v)
+		Hub.Flags.AutoGate = v
+		if v then setStatus("Auto Gate เปิด — เช็คทุก 6 วิ") end
+	end)
+	button("เช็ค Gate ตอนนี้", function()
+		local info = request("GateInfo")
+		local g = info and info.gate
+		if typeof(g) ~= "table" then setStatus("GateInfo: ไม่มีข้อมูล") return end
+		setStatus(string.format("Gate=%s · open=%s · เหลือ %d วิ",
+			tostring(g.kind), tostring(g.open),
+			math.max(0, (tonumber(g.closesAt) or 0) - (tonumber(g.now) or os.time()))))
+	end, nil, 36)
+
+	-- ===== INFINITY =====
+	section("♾️ INFINITY MODE")
+	local infOpts = {}
+	for _, m in ipairs(INFINITY_MAPS) do
+		infOpts[#infOpts + 1] = string.format("%d · %s (%s)", m.index, m.name, m.diff)
+	end
+	Hub.Flags.InfId = 1
+	dropdown("ด่าน", infOpts, 1, function(idx)
+		Hub.Flags.InfId = idx
+		setStatus("เลือกด่าน " .. idx .. " · " .. INFINITY_MAPS[idx].name)
+	end)
+	button("▶ เริ่ม Infinity ทันที", function()
+		local ok, lb = startMode({ kind = "infinity", id = Hub.Flags.InfId or 1 })
+		setStatus(ok and ("เริ่ม " .. lb) or ("ไม่สำเร็จ: " .. tostring(lb)))
+	end, Color3.fromRGB(42, 108, 82))
+
+	-- ===== WORLD BOSS =====
+	section("👹 WORLD BOSS (เลือกหลายตัวได้)")
+	Hub.Flags.WBBosses = {}
+	for _, b in ipairs(WORLD_BOSSES) do
+		toggle(string.format("%d. %s", b.rank, b.name), false, function(v)
+			Hub.Flags.WBBosses[b.id] = v or nil
+			if v then Hub.WBCursor = 0 end
+		end)
+	end
+	button("✔ เลือกทั้งหมด (10 ตัว)", function()
+		for _, b in ipairs(WORLD_BOSSES) do Hub.Flags.WBBosses[b.id] = true end
+		setStatus("เลือก WB ครบ 10 ตัว")
+	end, Color3.fromRGB(42, 108, 82), 36)
+	button("✖ ล้างที่เลือก", function()
+		Hub.Flags.WBBosses = {}
+		Hub.WBCursor = 0
+		setStatus("ล้างรายชื่อ WB แล้ว")
+	end, Color3.fromRGB(108, 52, 68), 36)
+	button("▶ ลง World Boss ตัวถัดไปในคิว", function()
+		local b = nextWorldBoss()
+		if not b then setStatus("ยังไม่ได้เลือก World Boss") return end
+		local ok, lb = startMode({ kind = "worldBoss", id = b.id })
+		setStatus(ok and ("ลง " .. lb) or ("ไม่สำเร็จ: " .. tostring(lb)))
+	end, Color3.fromRGB(96, 70, 132), 36)
+
+	-- ===== RESTART =====
+	section("⏱️ AUTO RESTART MATCH")
+	Hub.Flags.RestartMins = 5
+	Hub.Flags.AutoRestart = true
+	slider("Restart ทุก", 1, 30, 5, function(v)
+		Hub.Flags.RestartMins = v
+		setStatus("ตั้ง Restart ทุก " .. v .. " นาที")
+	end)
+	toggle("เปิด Auto Restart ตามเวลา", true, function(v)
+		Hub.Flags.AutoRestart = v
+		if v then
+			if Hub.BattleStart == 0 then Hub.BattleStart = os.clock() end
+			setStatus("Auto Restart เปิด")
+		else
+			setStatus("Auto Restart ปิด")
+		end
+	end)
+	toggle("เริ่มรอบใหม่ทันทีเมื่อจบรอบ", false, function(v)
+		Hub.Flags.AutoNext = v
+	end)
+	button("🔄 Restart ทันที (โหมดเดิม)", function()
+		restartNow("manual")
+	end, Color3.fromRGB(48, 82, 128))
+	button("ℹ ดูโหมดที่จับได้", function()
+		local el = Hub.BattleStart > 0 and math.floor(os.clock() - Hub.BattleStart) or 0
+		setStatus("โหมด: " .. modeLabel(Hub.Mode) .. " · ผ่านมา " .. el .. " วิ · inBattle=" .. tostring(isInBattle()))
+	end, nil, 36)
+
+	-- ===== UTIL =====
+	section("🛠 UTIL")
+	button("Leave Battle", function()
+		local ok = leaveBattle()
+		setStatus(ok and "LeaveBattle ok" or "LeaveBattle ล้มเหลว")
+	end, Color3.fromRGB(108, 52, 68), 36)
+	button("🛑 หยุดทั้งหมด / ปิดเมนู", function()
+		Hub.Stop()
+	end, Color3.fromRGB(148, 40, 55))
+
+	close.Activated:Connect(function() Hub.Stop() end)
+	min.Activated:Connect(function()
+		if body.Visible then
+			body.Visible = false
+			StatusLabel.Position = UDim2.new(0, 8, 0, 44)
+			root.Size = UDim2.new(0, 340, 0, 82)
+			min.Text = "+"
+		else
+			body.Visible = true
+			StatusLabel.Position = UDim2.new(0, 8, 1, -38)
+			root.Size = UDim2.new(0, 340, 0, 470)
+			min.Text = "−"
+		end
+	end)
+
+	return gui
+end
+
+-- ================== BOOT ==================
+task.spawn(function()
+	if not (GR and BS) then
+		print("[2K] ไม่พบ Game2D.Remotes")
+		return
+	end
+	local gui = buildUI()
+	Hub.Stop = function()
+		Hub.Running = false
+		Hub.Flags.AutoGate = false
+		Hub.Flags.AutoRestart = false
+		Hub.Flags.AutoNext = false
+		for _, c in ipairs(Hub.Conns) do pcall(function() c:Disconnect() end) end
+		pcall(function() gui:Destroy() end)
+		if getgenv().TwoK == Hub then getgenv().TwoK = nil end
+		print("[2K] stopped")
+	end
+
+	Hub.Conns[#Hub.Conns + 1] = LP.Idled:Connect(function()
+		local VU = game:GetService("VirtualUser")
+		pcall(function() VU:CaptureController() end)
+		pcall(function() VU:Button2Down(Vector2.new(0, 0)) end)
+		pcall(function() VU:Button2Up(Vector2.new(0, 0)) end)
+	end)
+
+	-- ถ้าอยู่ในเกมแล้ว ให้ดึงข้อมูลรอบปัจจุบัน
+	task.wait(0.6)
+	Hub.BattleStart = os.clock()
+	setStatus("พร้อมใช้งาน · ใส่ Webhook แล้วกดทดสอบ")
+end)
